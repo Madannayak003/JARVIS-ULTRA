@@ -65,6 +65,17 @@ _shutdown_started = False
 PROJECT_ROOT = Path(__file__).resolve().parent
 WEB_HUD_DIRECTORY = PROJECT_ROOT / "hud" / "web"
 WEB_HUD_URL = "http://127.0.0.1:3000"
+WEB_HUD_LOG_PATH = PROJECT_ROOT / "data" / "logs" / "hud_web.log"
+
+
+def _append_web_hud_log(message: str) -> None:
+    """Append a diagnostic line to the Next.js log without affecting startup."""
+    try:
+        with WEB_HUD_LOG_PATH.open("a", encoding="utf-8", buffering=1) as log_file:
+            log_file.write(f"{message}\n")
+            log_file.flush()
+    except Exception as error:
+        debug_print(f"[MAIN HUD] Could not write HUD diagnostic: {error}")
 
 
 # * =============================================================
@@ -89,13 +100,18 @@ def start_web_hud() -> bool:
 
     log_directory = PROJECT_ROOT / "data" / "logs"
     log_directory.mkdir(parents=True, exist_ok=True)
-    web_log_path = log_directory / "hud_web.log"
+    web_log_path = WEB_HUD_LOG_PATH
 
     try:
         web_log = open(web_log_path, "a", encoding="utf-8", buffering=1)
         creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
         debug_print("[MAIN HUD] Starting Next.js HUD...")
+        web_log.write(
+            f"\n[MAIN HUD] Launching npm run dev; cwd={WEB_HUD_DIRECTORY}; "
+            f"url={WEB_HUD_URL}\n"
+        )
+        web_log.flush()
 
         _web_hud_process = subprocess.Popen(
             [npm_command, "run", "dev"],
@@ -127,20 +143,68 @@ def wait_for_web_hud(timeout: float = 30.0) -> bool:
     import urllib.request
 
     debug_print("[MAIN HUD] Waiting for Next.js HUD...")
-    started = time.time()
+    started = time.monotonic()
+    http_failures = 0
+    last_http_error = ""
+    next_failure_log = started
 
-    while time.time() - started < timeout:
+    while time.monotonic() - started < timeout:
         if _shutdown_event.is_set():
+            return False
+
+        process = _web_hud_process
+        if process is None:
+            _append_web_hud_log(
+                "[MAIN HUD] Readiness aborted: Next.js process handle is missing."
+            )
+            print("[MAIN HUD] ERROR: Next.js process handle is missing.")
+            return False
+
+        exit_code = process.poll()
+        if exit_code is not None:
+            elapsed = time.monotonic() - started
+            diagnostic = (
+                "[MAIN HUD] Next.js exited before readiness: "
+                f"exit_code={exit_code}; elapsed={elapsed:.2f}s; "
+                f"cwd={WEB_HUD_DIRECTORY}; url={WEB_HUD_URL}; "
+                f"http_failures={http_failures}; "
+                f"last_http_error={last_http_error or 'none'}"
+            )
+            _append_web_hud_log(diagnostic)
+            print(
+                "[MAIN HUD] ERROR: Next.js exited before becoming ready "
+                f"(code {exit_code}, after {elapsed:.2f}s)."
+            )
             return False
 
         try:
             with urllib.request.urlopen(WEB_HUD_URL, timeout=1):
                 debug_print("[MAIN HUD] Next.js HUD is ready.")
                 return True
-        except Exception:
+        except Exception as error:
+            http_failures += 1
+            last_http_error = f"{type(error).__name__}: {error}"
+            now = time.monotonic()
+            if now >= next_failure_log:
+                _append_web_hud_log(
+                    "[MAIN HUD] HTTP readiness check failed: "
+                    f"elapsed={now - started:.2f}s; "
+                    f"error={last_http_error}; attempts={http_failures}"
+                )
+                next_failure_log = now + 5.0
             time.sleep(0.25)
 
-    print("[MAIN HUD] ERROR: Next.js HUD did not become ready.")
+    elapsed = time.monotonic() - started
+    _append_web_hud_log(
+        "[MAIN HUD] Readiness timeout: "
+        f"elapsed={elapsed:.2f}s; http_failures={http_failures}; "
+        f"last_http_error={last_http_error or 'none'}; "
+        f"process_exit_code={_web_hud_process.poll() if _web_hud_process else 'missing'}"
+    )
+    print(
+        "[MAIN HUD] ERROR: Next.js HUD did not become ready "
+        f"after {elapsed:.2f}s ({http_failures} HTTP check failures)."
+    )
     return False
 
 
